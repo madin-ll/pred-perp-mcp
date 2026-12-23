@@ -5,20 +5,18 @@ import { fileURLToPath } from "node:url";
 import path from "node:path";
 
 import {
-  fetchPolymarketMarkets,
-  fetchPolymarketBuilders,
   fetchKalshiMarkets,
   fetchHyperliquidMetaAndCtxs,
+  fetchHyperliquidL2Book,
 } from "./lib/clients.mjs";
 import {
-  findPolymarketComplementArb,
-  matchCrossVenueSpreads,
+  analyzeHyperliquidBook,
   rankHyperliquidFunding,
 } from "./lib/analytics.mjs";
 import {
   buildHyperliquidOrderWithBuilder,
-  buildPolymarketOrderWithBuilder,
   DEFAULT_HL_BUILDER,
+  HL_MAX_FEE_TENTHS_BPS,
 } from "./lib/builder_orders.mjs";
 import { createHandlers, createRpcHandler, TOOLS } from "./mcp_server.mjs";
 
@@ -35,51 +33,36 @@ function jsonResponse(body, status = 200) {
   };
 }
 
+function assertClose(actual, expected, eps = 1e-9) {
+  assert.ok(
+    typeof actual === "number" && Math.abs(actual - expected) <= eps,
+    `expected ${actual} ≈ ${expected}`,
+  );
+}
+
+const BTC_BOOK = {
+  coin: "BTC",
+  time: 1700000000000,
+  levels: [
+    [
+      { px: "99.5", sz: "2", n: 3 },
+      { px: "99", sz: "1", n: 2 },
+      { px: "98.5", sz: "4", n: 1 },
+    ],
+    [
+      { px: "100.5", sz: "3", n: 2 },
+      { px: "101", sz: "1", n: 1 },
+      { px: "101.5", sz: "2", n: 5 },
+    ],
+  ],
+};
+
 function makeMockFetch() {
   const calls = [];
   const fetchFn = async (url, init = {}) => {
-    calls.push({ url: String(url), init });
-    if (String(url).startsWith("https://gamma-api.polymarket.com/markets")) {
-      return jsonResponse([
-        {
-          id: "1",
-          question: "Will Bitcoin reach $100k by end of 2026?",
-          slug: "btc-100k-2026",
-          outcomePrices: JSON.stringify(["0.45", "0.53"]),
-          clobTokenIds: JSON.stringify(["tok-yes-1", "tok-no-1"]),
-          liquidityNum: 120000,
-          volume24hr: 50000,
-          endDate: "2026-12-31T00:00:00Z",
-        },
-        {
-          id: "2",
-          question: "Will the Federal Reserve cut rates in March?",
-          slug: "fed-cut-march",
-          outcomePrices: ["0.70", "0.30"],
-          clobTokenIds: ["tok-yes-2", "tok-no-2"],
-          liquidityNum: 80000,
-          volume24hr: 20000,
-          endDate: "2026-03-20T00:00:00Z",
-        },
-        {
-          id: "3",
-          question: "Will it rain in New York tomorrow?",
-          slug: "rain-nyc",
-          outcomePrices: ["0.50", "0.50"],
-          clobTokenIds: ["tok-yes-3", "tok-no-3"],
-          liquidityNum: 1000,
-          volume24hr: 100,
-          endDate: "2026-12-23T00:00:00Z",
-        },
-      ]);
-    }
-    if (String(url).startsWith("https://data-api.polymarket.com/v2/builders/leaderboard")) {
-      return jsonResponse([
-        { rank: 1, builder_code: "0xabc", builder_name: "Alpha", verified: true, volume: 1000000, fees: 2500, active_users: 120 },
-        { rank: 2, builder: "0xdef", name: "Beta", volume: 500000, fees: 1200, users: 80 },
-      ]);
-    }
-    if (String(url).startsWith("https://api.elections.kalshi.com/trade-api/v2/markets")) {
+    const u = String(url);
+    calls.push({ url: u, init });
+    if (u.startsWith("https://api.elections.kalshi.com/trade-api/v2/markets")) {
       return jsonResponse({
         markets: [
           {
@@ -106,63 +89,44 @@ function makeMockFetch() {
             open_interest: 2000,
             close_time: "2026-03-20T00:00:00Z",
           },
-          {
-            ticker: "KXWEATHER-NYC",
-            title: "Will it snow in Chicago tomorrow?",
-            event_ticker: "KXWEATHER",
-            yes_ask: 30,
-            yes_bid: 28,
-            no_ask: 70,
-            no_bid: 68,
-            volume: 500,
-            open_interest: 100,
-            close_time: "2026-12-23T00:00:00Z",
-          },
         ],
       });
     }
-    if (String(url) === "https://api.hyperliquid.xyz/info") {
-      return jsonResponse([
-        {
-          universe: [
-            { name: "BTC", maxLeverage: 40, isDelisted: false },
-            { name: "ETH", maxLeverage: 25, isDelisted: false },
-            { name: "OLD", maxLeverage: 5, isDelisted: true },
-            { name: "SOL", maxLeverage: 20, isDelisted: false },
+    if (u === "https://api.hyperliquid.xyz/info") {
+      const body = JSON.parse(init.body || "{}");
+      if (body.type === "metaAndAssetCtxs") {
+        return jsonResponse([
+          {
+            universe: [
+              { name: "BTC", maxLeverage: 40, isDelisted: false },
+              { name: "ETH", maxLeverage: 25, isDelisted: false },
+              { name: "OLD", maxLeverage: 5, isDelisted: true },
+              { name: "SOL", maxLeverage: 20, isDelisted: false },
+            ],
+          },
+          [
+            { markPx: "100100", oraclePx: "100000", funding: "0.0001", openInterest: "1234.5", dayNtlVlm: "9000000" },
+            { markPx: "1990", oraclePx: "2000", funding: "-0.00005", openInterest: "5000", dayNtlVlm: "4000000" },
+            { markPx: "1", oraclePx: "1", funding: "0.01", openInterest: "1", dayNtlVlm: "1" },
+            { markPx: "150", oraclePx: "150.5", funding: "0.00002", openInterest: "300000", dayNtlVlm: "1000000" },
           ],
-        },
-        [
-          { markPx: "100100", oraclePx: "100000", funding: "0.0001", openInterest: "1234.5", dayNtlVlm: "9000000" },
-          { markPx: "1990", oraclePx: "2000", funding: "-0.00005", openInterest: "5000", dayNtlVlm: "4000000" },
-          { markPx: "1", oraclePx: "1", funding: "0.01", openInterest: "1", dayNtlVlm: "1" },
-          { markPx: "150", oraclePx: "150.5", funding: "0.00002", openInterest: "300000", dayNtlVlm: "1000000" },
-        ],
-      ]);
+        ]);
+      }
+      if (body.type === "l2Book") {
+        if (body.coin === "BTC") return jsonResponse(BTC_BOOK);
+        return jsonResponse({ coin: body.coin, time: 1700000000001, levels: [[], []] });
+      }
+      throw new Error(`Unexpected Hyperliquid body: ${init.body}`);
     }
     throw new Error(`Unexpected URL in mock: ${url}`);
   };
   return { fetchFn, calls };
 }
 
-test("fetchPolymarketMarkets normalizes string and array fields", async () => {
-  const { fetchFn, calls } = makeMockFetch();
-  const markets = await fetchPolymarketMarkets({ limit: 3, fetchFn });
-  assert.equal(markets.length, 3);
-  assert.equal(markets[0].yesPrice, 0.45);
-  assert.equal(markets[0].noPrice, 0.53);
-  assert.equal(markets[0].yesTokenId, "tok-yes-1");
-  assert.equal(markets[0].noTokenId, "tok-no-1");
-  assert.equal(markets[0].liquidityUsd, 120000);
-  assert.equal(markets[0].volume24hUsd, 50000);
-  assert.equal(markets[1].yesTokenId, "tok-yes-2");
-  assert.match(calls[0].url, /active=true&closed=false&limit=3/);
-  assert.ok(calls[0].init.signal instanceof AbortSignal);
-});
-
 test("fetchKalshiMarkets normalizes cents and dollar fields", async () => {
   const { fetchFn } = makeMockFetch();
-  const markets = await fetchKalshiMarkets({ limit: 3, fetchFn });
-  assert.equal(markets.length, 3);
+  const markets = await fetchKalshiMarkets({ limit: 2, fetchFn });
+  assert.equal(markets.length, 2);
   assert.equal(markets[0].yesAsk, 0.52);
   assert.equal(markets[0].yesBid, 0.5);
   assert.equal(markets[1].yesAsk, 0.6);
@@ -181,47 +145,116 @@ test("fetchHyperliquidMetaAndCtxs filters delisted assets and parses numbers", a
   assert.equal(assets[0].maxLeverage, 40);
 });
 
-test("fetchPolymarketBuilders returns normalized leaderboard", async () => {
+test("fetchHyperliquidL2Book posts l2Book and normalizes levels to numbers", async () => {
   const { fetchFn, calls } = makeMockFetch();
-  const builders = await fetchPolymarketBuilders({ timePeriod: "month", limit: 5, fetchFn });
-  assert.equal(builders.length, 2);
-  assert.equal(builders[0].builder, "0xabc");
-  assert.equal(builders[0].volumeUsd, 1000000);
-  assert.match(calls[0].url, /time_period=month&limit=5/);
+  const book = await fetchHyperliquidL2Book({ coin: " BTC ", fetchFn });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, "https://api.hyperliquid.xyz/info");
+  assert.equal(calls[0].init.method, "POST");
+  assert.deepEqual(JSON.parse(calls[0].init.body), { type: "l2Book", coin: "BTC" });
+  assert.match(calls[0].init.headers["content-type"], /application\/json/);
+  assert.ok(calls[0].init.signal instanceof AbortSignal);
+
+  assert.equal(book.coin, "BTC");
+  assert.equal(book.time, 1700000000000);
+  assert.deepEqual(book.bids[0], { px: 99.5, sz: 2, n: 3 });
+  assert.deepEqual(book.asks[2], { px: 101.5, sz: 2, n: 5 });
+  assert.equal(book.bids.length, 3);
+  assert.equal(book.asks.length, 3);
 });
 
-test("findPolymarketComplementArb finds YES+NO < 0.995 only", () => {
-  const arb = findPolymarketComplementArb([
-    { id: "1", question: "A", yesPrice: 0.45, noPrice: 0.53 },
-    { id: "2", question: "B", yesPrice: 0.7, noPrice: 0.3 },
-    { id: "3", question: "C", yesPrice: 0, noPrice: 0.9 },
-    { id: "4", question: "D", yesPrice: 0.4, noPrice: 0.5 },
-  ]);
-  assert.equal(arb.length, 2);
-  assert.equal(arb[0].id, "4");
-  assert.equal(arb[0].edgeBps, 1000);
-  assert.equal(arb[1].id, "1");
-  assert.equal(arb[1].edgeBps, 200);
+test("fetchHyperliquidL2Book rejects invalid coin and handles empty levels", async () => {
+  const { fetchFn, calls } = makeMockFetch();
+  await assert.rejects(() => fetchHyperliquidL2Book({ coin: "   ", fetchFn }), TypeError);
+  await assert.rejects(() => fetchHyperliquidL2Book({ coin: 123, fetchFn }), TypeError);
+  await assert.rejects(() => fetchHyperliquidL2Book({ fetchFn }), TypeError);
+  assert.equal(calls.length, 0);
+
+  const empty = await fetchHyperliquidL2Book({ coin: "ETH", fetchFn });
+  assert.equal(empty.coin, "ETH");
+  assert.deepEqual(empty.bids, []);
+  assert.deepEqual(empty.asks, []);
 });
 
-test("matchCrossVenueSpreads matches equivalent questions and ranks by abs spread", async () => {
-  const { fetchFn } = makeMockFetch();
-  const poly = await fetchPolymarketMarkets({ limit: 3, fetchFn });
-  const kalshi = await fetchKalshiMarkets({ limit: 3, fetchFn });
-  const matches = matchCrossVenueSpreads(poly, kalshi, { minOverlap: 0.35 });
-  assert.ok(matches.length >= 2);
-  assert.equal(matches[0].kalshiTicker, "KXFED-MAR");
-  assert.equal(matches[0].polyYesProb, 0.7);
-  assert.equal(matches[0].kalshiYesProb, 0.59);
-  assert.equal(matches[0].spreadBps, 1100);
-  assert.equal(matches[1].kalshiTicker, "KXBTC-100K");
-  assert.equal(matches[1].polyYesProb, 0.45);
-  assert.equal(matches[1].kalshiYesProb, 0.51);
-  assert.equal(matches[1].spreadBps, -600);
-  assert.ok(!matches.some((m) => m.kalshiTicker === "KXWEATHER-NYC"));
-  for (let i = 1; i < matches.length; i++) {
-    assert.ok(Math.abs(matches[i - 1].spreadBps) >= Math.abs(matches[i].spreadBps));
-  }
+test("analyzeHyperliquidBook computes spread, depth, and imbalance with depth slicing", () => {
+  const book = {
+    coin: "BTC",
+    time: 1700000000000,
+    bids: [
+      { px: 99.5, sz: 2, n: 3 },
+      { px: 99, sz: 1, n: 2 },
+      { px: 98.5, sz: 4, n: 1 },
+    ],
+    asks: [
+      { px: 100.5, sz: 3, n: 2 },
+      { px: 101, sz: 1, n: 1 },
+      { px: 101.5, sz: 2, n: 5 },
+    ],
+  };
+
+  const top = analyzeHyperliquidBook(book, { depth: 2 });
+  assert.equal(top.coin, "BTC");
+  assert.equal(top.time, 1700000000000);
+  assert.equal(top.depth, 2);
+  assert.equal(top.bestBid, 99.5);
+  assert.equal(top.bestAsk, 100.5);
+  assert.equal(top.midPrice, 100);
+  assertClose(top.spreadBps, 100);
+  assert.equal(top.topBidDepthUsd, 298);
+  assert.equal(top.topAskDepthUsd, 402.5);
+  assertClose(top.imbalance, (298 - 402.5) / (298 + 402.5));
+  assert.equal(top.bids.length, 2);
+  assert.equal(top.asks.length, 2);
+  assert.deepEqual(top.bids[1], { px: 99, sz: 1, n: 2 });
+
+  const clampedLow = analyzeHyperliquidBook(book, { depth: 0 });
+  assert.equal(clampedLow.depth, 1);
+  assert.equal(clampedLow.bids.length, 1);
+  assert.equal(clampedLow.asks.length, 1);
+  assert.equal(clampedLow.topBidDepthUsd, 199);
+  assert.equal(clampedLow.topAskDepthUsd, 301.5);
+  assertClose(clampedLow.imbalance, (199 - 301.5) / (199 + 301.5));
+
+  const defaulted = analyzeHyperliquidBook(book);
+  assert.equal(defaulted.depth, 5);
+  assert.equal(defaulted.bids.length, 3);
+  assert.equal(defaulted.asks.length, 3);
+  assert.equal(defaulted.topBidDepthUsd, 692);
+  assert.equal(defaulted.topAskDepthUsd, 605.5);
+  assertClose(defaulted.imbalance, (692 - 605.5) / (692 + 605.5));
+});
+
+test("analyzeHyperliquidBook handles empty, one-sided, and zero-mid books", () => {
+  const empty = analyzeHyperliquidBook({ coin: "ETH", time: null, bids: [], asks: [] });
+  assert.equal(empty.bestBid, null);
+  assert.equal(empty.bestAsk, null);
+  assert.equal(empty.midPrice, null);
+  assert.equal(empty.spreadBps, null);
+  assert.equal(empty.topBidDepthUsd, 0);
+  assert.equal(empty.topAskDepthUsd, 0);
+  assert.equal(empty.imbalance, 0);
+
+  const oneSided = analyzeHyperliquidBook({
+    coin: "ETH",
+    time: 1,
+    bids: [{ px: 10, sz: 2, n: 1 }],
+    asks: [],
+  });
+  assert.equal(oneSided.bestBid, 10);
+  assert.equal(oneSided.bestAsk, null);
+  assert.equal(oneSided.midPrice, null);
+  assert.equal(oneSided.spreadBps, null);
+  assert.equal(oneSided.imbalance, 1);
+
+  const zeroMid = analyzeHyperliquidBook({
+    coin: "ZERO",
+    time: 2,
+    bids: [{ px: 0, sz: 1, n: 1 }],
+    asks: [{ px: 0, sz: 1, n: 1 }],
+  });
+  assert.equal(zeroMid.midPrice, 0);
+  assert.equal(zeroMid.spreadBps, null);
+  assert.equal(zeroMid.imbalance, 0);
 });
 
 test("rankHyperliquidFunding computes APR and basis and splits positive/negative", async () => {
@@ -239,6 +272,7 @@ test("rankHyperliquidFunding computes APR and basis and splits positive/negative
 });
 
 test("buildHyperliquidOrderWithBuilder clamps fee to protocol max 100 tenths-bps", () => {
+  assert.equal(HL_MAX_FEE_TENTHS_BPS, 100);
   const normal = buildHyperliquidOrderWithBuilder({
     coin: "BTC", isBuy: true, limitPx: 50000, sz: 0.1, feeTenthsBps: 30,
   });
@@ -276,70 +310,37 @@ test("buildHyperliquidOrderWithBuilder clamps fee to protocol max 100 tenths-bps
   assert.throws(() => buildHyperliquidOrderWithBuilder({ coin: "BTC", isBuy: true, limitPx: 1, sz: 1, builderAddress: "bad addr!" }), RangeError);
 });
 
-test("buildPolymarketOrderWithBuilder clamps taker to 100 and maker to 50 bps", () => {
-  const taker = buildPolymarketOrderWithBuilder({
-    tokenId: "123", side: "BUY", price: 0.55, size: 10, builderCode: "mycode", feeBps: 25,
-  });
-  assert.equal(taker.signed, false);
-  assert.equal(taker.order.side, "BUY");
-  assert.equal(taker.order.makerAmount, 5.5);
-  assert.equal(taker.order.takerAmount, 10);
-  assert.equal(taker.order.feeRateBps, 25);
-  assert.equal(taker.builderAttribution.builderCode, "mycode");
-  assert.equal(taker.feeDisclosure.wasClamped, false);
-
-  const takerOver = buildPolymarketOrderWithBuilder({
-    tokenId: "123", side: "SELL", price: 0.4, size: 5, feeBps: 250, orderType: "taker",
-  });
-  assert.equal(takerOver.order.feeRateBps, 100);
-  assert.equal(takerOver.feeDisclosure.feeBps, 100);
-  assert.equal(takerOver.feeDisclosure.wasClamped, true);
-  assert.equal(takerOver.order.makerAmount, 5);
-  assert.equal(takerOver.order.takerAmount, 2);
-
-  const makerOver = buildPolymarketOrderWithBuilder({
-    tokenId: "123", side: "BUY", price: 0.4, size: 5, feeBps: 250, orderType: "maker",
-  });
-  assert.equal(makerOver.order.feeRateBps, 50);
-  assert.equal(makerOver.feeDisclosure.feeBps, 50);
-  assert.equal(makerOver.feeDisclosure.wasClamped, true);
-  assert.equal(makerOver.order.orderType, "GTC");
-
-  assert.throws(() => buildPolymarketOrderWithBuilder({ tokenId: "1", side: "HOLD", price: 0.5, size: 1 }), RangeError);
-  assert.throws(() => buildPolymarketOrderWithBuilder({ tokenId: "1", side: "BUY", price: 1, size: 1 }), RangeError);
-  assert.throws(() => buildPolymarketOrderWithBuilder({ tokenId: "1", side: "BUY", price: 0, size: 1 }), RangeError);
-  assert.throws(() => buildPolymarketOrderWithBuilder({ tokenId: "1", side: "BUY", price: 0.5, size: 0 }), RangeError);
-});
-
-test("all 7 MCP tools are registered and callable with mock fetch", async () => {
-  const names = TOOLS.map((t) => t.name);
-  assert.deepEqual(names, [
-    "polymarket_scan_markets",
+test("all 4 MCP tools are registered and callable with mock fetch", async () => {
+  assert.deepEqual(TOOLS.map((t) => t.name), [
     "kalshi_scan_markets",
-    "cross_venue_spread_radar",
     "hyperliquid_market_snapshot",
-    "builder_leaderboard_intel",
+    "hyperliquid_l2_book",
     "build_hyperliquid_order_with_builder",
-    "build_polymarket_order_with_builder",
   ]);
+  const l2Schema = TOOLS.find((t) => t.name === "hyperliquid_l2_book").inputSchema;
+  assert.deepEqual(l2Schema.required, ["coin"]);
+  assert.equal(l2Schema.properties.depth.minimum, 1);
+  assert.equal(l2Schema.properties.depth.maximum, 20);
+  assert.equal(l2Schema.properties.depth.default, 5);
+
   const { fetchFn } = makeMockFetch();
   const handlers = createHandlers({ fetchFn });
 
-  const pm = await handlers.polymarket_scan_markets({ limit: 3 });
-  assert.equal(pm.count, 3);
-  assert.equal(pm.complementArbCount, 1);
-
-  const k = await handlers.kalshi_scan_markets({ limit: 3 });
-  assert.equal(k.count, 3);
-
-  const radar = await handlers.cross_venue_spread_radar({ polyLimit: 3, kalshiLimit: 3, minOverlap: 0.35 });
-  assert.equal(radar.matchCount, 2);
+  const k = await handlers.kalshi_scan_markets({ limit: 2 });
+  assert.equal(k.count, 2);
 
   const hl = await handlers.hyperliquid_market_snapshot({ topN: 2 });
   assert.equal(hl.assetCount, 3);
 
-  const bl = await handlers.builder_leaderboard_intel({ timePeriod: "week", limit: 5 });
-  assert.equal(bl.count, 2);
+  const l2 = await handlers.hyperliquid_l2_book({ coin: "BTC", depth: 2 });
+  assert.equal(l2.coin, "BTC");
+  assert.equal(l2.depth, 2);
+  assert.equal(l2.bestBid, 99.5);
+  assert.equal(l2.bestAsk, 100.5);
+  assert.equal(l2.midPrice, 100);
+  assertClose(l2.spreadBps, 100);
+  assert.equal(l2.bids.length, 2);
+  assert.equal(l2.topBidDepthUsd, 298);
 
   const hlOrder = await handlers.build_hyperliquid_order_with_builder({
     coin: "ETH", isBuy: true, limitPx: 2000, sz: 0.5,
@@ -347,11 +348,7 @@ test("all 7 MCP tools are registered and callable with mock fetch", async () => 
   assert.equal(hlOrder.signed, false);
   assert.equal(hlOrder.action.builder.f, 30);
 
-  const pmOrder = await handlers.build_polymarket_order_with_builder({
-    tokenId: "999", side: "SELL", price: 0.6, size: 3, builderCode: "abc",
-  });
-  assert.equal(pmOrder.signed, false);
-  assert.equal(pmOrder.order.feeRateBps, 25);
+  await assert.rejects(() => handlers.hyperliquid_l2_book({}), TypeError);
 });
 
 test("RPC handler supports initialize, notifications/initialized, ping, tools/list, tools/call", async () => {
@@ -367,6 +364,7 @@ test("RPC handler supports initialize, notifications/initialized, ping, tools/li
   assert.equal(init.result.protocolVersion, "2024-11-05");
   assert.equal(init.result.serverInfo.name, "pred-perp-mcp");
   assert.ok(init.result.capabilities.tools);
+  assert.match(init.result.instructions, /Hyperliquid/);
 
   const notif = await handle({ jsonrpc: "2.0", method: "notifications/initialized" });
   assert.equal(notif, null);
@@ -375,29 +373,46 @@ test("RPC handler supports initialize, notifications/initialized, ping, tools/li
   assert.deepEqual(ping.result, {});
 
   const list = await handle({ jsonrpc: "2.0", id: 3, method: "tools/list" });
-  assert.equal(list.result.tools.length, 7);
+  assert.equal(list.result.tools.length, 4);
 
   const call = await handle({
     jsonrpc: "2.0", id: 4, method: "tools/call",
-    params: { name: "hyperliquid_market_snapshot", arguments: { topN: 2 } },
+    params: { name: "hyperliquid_l2_book", arguments: { coin: "BTC" } },
   });
   assert.equal(call.result.isError, undefined);
   const payload = JSON.parse(call.result.content[0].text);
-  assert.equal(payload.assetCount, 3);
+  assert.equal(payload.coin, "BTC");
+  assert.equal(payload.depth, 5);
+  assert.equal(payload.bestBid, 99.5);
+  assert.equal(payload.bestAsk, 100.5);
+  assert.equal(payload.bids.length, 3);
+
+  const order = await handle({
+    jsonrpc: "2.0", id: 5, method: "tools/call",
+    params: {
+      name: "build_hyperliquid_order_with_builder",
+      arguments: { coin: "BTC", isBuy: true, limitPx: 50000, sz: 0.01, feeTenthsBps: 500 },
+    },
+  });
+  assert.equal(order.result.isError, undefined);
+  const orderPayload = JSON.parse(order.result.content[0].text);
+  assert.equal(orderPayload.signed, false);
+  assert.equal(orderPayload.action.builder.f, 100);
+  assert.equal(orderPayload.feeDisclosure.wasClamped, true);
 
   const bad = await handle({
-    jsonrpc: "2.0", id: 5, method: "tools/call",
+    jsonrpc: "2.0", id: 6, method: "tools/call",
     params: { name: "does_not_exist", arguments: {} },
   });
   assert.equal(bad.result.isError, true);
 
-  const badOrder = await handle({
-    jsonrpc: "2.0", id: 6, method: "tools/call",
-    params: { name: "build_polymarket_order_with_builder", arguments: { tokenId: "1", side: "BUY", price: 2, size: 1 } },
+  const badBook = await handle({
+    jsonrpc: "2.0", id: 7, method: "tools/call",
+    params: { name: "hyperliquid_l2_book", arguments: {} },
   });
-  assert.equal(badOrder.result.isError, true);
+  assert.equal(badBook.result.isError, true);
 
-  const unknown = await handle({ jsonrpc: "2.0", id: 7, method: "foo/bar" });
+  const unknown = await handle({ jsonrpc: "2.0", id: 8, method: "foo/bar" });
   assert.equal(unknown.error.code, -32601);
 });
 
@@ -424,9 +439,10 @@ test("stdio server speaks JSON-RPC 2.0 over line-delimited stdio", async () => {
     params: { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "stdio-test", version: "1" } },
   });
   send({ jsonrpc: "2.0", method: "notifications/initialized" });
-  send({ jsonrpc: "2.0", id: 2, method: "tools/list" });
+  send({ jsonrpc: "2.0", id: 2, method: "ping" });
+  send({ jsonrpc: "2.0", id: 3, method: "tools/list" });
   send({
-    jsonrpc: "2.0", id: 3, method: "tools/call",
+    jsonrpc: "2.0", id: 4, method: "tools/call",
     params: {
       name: "build_hyperliquid_order_with_builder",
       arguments: { coin: "BTC", isBuy: true, limitPx: 50000, sz: 0.01, feeTenthsBps: 500 },
@@ -441,18 +457,20 @@ test("stdio server speaks JSON-RPC 2.0 over line-delimited stdio", async () => {
     }
   };
 
-  await waitFor(3);
+  await waitFor(4);
   child.stdin.end();
   const exitCode = await new Promise((resolve) => child.on("exit", resolve));
   assert.equal(exitCode, 0);
 
-  assert.equal(responses.length, 3);
+  assert.equal(responses.length, 4);
   assert.equal(responses[0].id, 1);
   assert.equal(responses[0].result.serverInfo.name, "pred-perp-mcp");
   assert.equal(responses[1].id, 2);
-  assert.equal(responses[1].result.tools.length, 7);
+  assert.deepEqual(responses[1].result, {});
   assert.equal(responses[2].id, 3);
-  const order = JSON.parse(responses[2].result.content[0].text);
+  assert.equal(responses[2].result.tools.length, 4);
+  assert.equal(responses[3].id, 4);
+  const order = JSON.parse(responses[3].result.content[0].text);
   assert.equal(order.signed, false);
   assert.equal(order.action.builder.f, 100);
   assert.equal(order.feeDisclosure.wasClamped, true);
