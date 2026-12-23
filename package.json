@@ -1,0 +1,28 @@
+{
+  "name": "pred-perp-mcp",
+  "version": "0.1.0",
+  "description": "Open-source, non-custodial MCP server for Polymarket + Kalshi + Hyperliquid trading intelligence and transparent builder-code fee order intent construction. Zero external npm dependencies.",
+  "type": "module",
+  "bin": {
+    "pred-perp-mcp": "./mcp_server.mjs"
+  },
+  "scripts": {
+    "start": "node mcp_server.mjs",
+    "test": "node --test test.mjs",
+    "smoke": "node mcp_server.mjs --smoke"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "license": "MIT",
+  "keywords": [
+    "mcp",
+    "polymarket",
+    "kalshi",
+    "hyperliquid",
+    "prediction-markets",
+    "perpetuals",
+    "builder-code"
+  ],
+  "dependencies": {}
+}
