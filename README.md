@@ -125,19 +125,17 @@ node --check mcp_server.mjs && node --test test.mjs
 
 ---
 
-## 📦 发布到 GitHub / Publishing to GitHub
+## 📦 从源码安装 / Install from Source
 
 ```bash
+git clone https://github.com/madin-ll/pred-perp-mcp.git
 cd pred-perp-mcp
-git init
-git add package.json lib/clients.mjs lib/analytics.mjs lib/builder_orders.mjs mcp_server.mjs test.mjs README.md
-git commit -m "feat: initial pred-perp-mcp MCP server"
-git branch -M main
-git remote add origin https://github.com/<your-user>/pred-perp-mcp.git
-git push -u origin main
+npm test
+npm run smoke
+npm start
 ```
 
-可选：`npm publish --access public`（`package.json` 已声明 `bin` 与零依赖）。
+可选：`npm link` 全局注册 `pred-perp-mcp` 命令，或 `npm publish --access public`（`package.json` 已声明 `bin` 与零依赖）。
 
 ---
 

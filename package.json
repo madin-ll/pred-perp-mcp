@@ -15,6 +15,14 @@
     "node": ">=22"
   },
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/madin-ll/pred-perp-mcp.git"
+  },
+  "homepage": "https://github.com/madin-ll/pred-perp-mcp#readme",
+  "bugs": {
+    "url": "https://github.com/madin-ll/pred-perp-mcp/issues"
+  },
   "keywords": [
     "mcp",
     "polymarket",
